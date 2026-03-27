@@ -1,6 +1,6 @@
 # 🎓 Secure Transcript Dashboard — Privacy-First Academic Data Pipeline
 
-> An automated, multi-tenant data privacy pipeline that ingests academic PDFs, uses Vision AI for OCR, and applies NLP-powered anonymization to redact PII while perfectly preserving academic data integrity.
+> An automated, multi-tenant data privacy pipeline that ingests academic PDFs, uses Vision AI for OCR, and applies State-of-the-Art Transformer-based Zero-Shot NER (GLiNER) backed by Presidio to redact PII while perfectly preserving academic data integrity.
 
 ---
 
@@ -11,7 +11,7 @@ Handling student academic records demands the highest level of data responsibili
 **Key capabilities:**
 - 📄 Ingests academic transcript PDFs for multiple universities in a single batch run
 - 🧠 Uses **Google Gemini 2.5 Flash Vision AI** for OCR on scanned/image-based PDFs
-- 🔒 Applies **Microsoft Presidio NLP masking** with custom academic-domain recognizers
+- 🤖 Applies **GLiNER (Zero-Shot NER)** for highly accurate, context-aware AI redaction, with Presidio acting as a safety net
 - 📊 Renders an interactive dashboard for reviewing masked vs. raw transcripts side-by-side
 - ⬇️ Supports one-click download of the masked output for compliance workflows
 
@@ -19,25 +19,24 @@ Handling student academic records demands the highest level of data responsibili
 
 ## 🏛️ Anonymization Architecture
 
-The pipeline uses **Microsoft Presidio** — an industry-standard NLP-powered anonymization engine — augmented with four custom regex recognizers tuned specifically for academic transcripts.
+The pipeline utilizes a bleeding-edge dual-layer AI strategy moving far beyond traditional regex patterns:
 
 ```
-PDF → [OCR: pdfplumber / Gemini Vision] → Raw Text → [Presidio NLP Masking] → ✅ Masked Text
+PDF → [OCR: pdfplumber / Gemini] → Raw Text → [Layer 1: GLiNER Transformer] → [Layer 2: Presidio Safety Net] → ✅ Masked Text
 ```
 
-### Built-in Presidio Entities
-Standard NLP models cover: `PERSON`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `DATE_TIME`
+### Layer 1: GLiNER (Generalist and Lightweight NER)
+Instead of rigidly coding regex rules that break when universities format IDs differently, the pipeline leverages **GLiNER** (`urchade/gliner_medium-v2.1`), a bidirectional transformer. We prompt it dynamically to zero-shot discover:
+- `student name` → `<PERSON>`
+- `student id` → `<STUDENT_ID>`
+- `home address` → `<STREET_ADDRESS>`
+- `phone number` → `<PHONE_NUMBER>`
+- `email` → `<EMAIL_ADDRESS>`
 
-### Custom Academic Recognizers
+### Layer 2: Presidio NLP (Safety Net)
+The partially masked text is then passed through **Microsoft Presidio** to act as a fallback safety net. It looks for universal formats that don't require complex context, such as `DATE_TIME` or leftover partial `LOCATION`s.
 
-| Recognizer | Regex Pattern | Example Match |
-|---|---|---|
-| `STUDENT_ID` | `[A-Z]\d{8}` | `N12345678` |
-| `STREET_ADDRESS` | Civic number + street suffix | `123 Elm Drive` |
-| `LOCATION` | City, State ZIP | `Tampa, FL 33620` |
-| `PERSON` | `Record of: <Name>` lookbehind | `Record of: Jane Doe` |
-
-All detected entities are replaced with bracketed tags (e.g., `<PERSON>`, `<STUDENT_ID>`) so the structure of the transcript is perfectly preserved for academic review.
+All detected entities are replaced with bracketed tags so the structural integrity of the transcript is perfectly preserved for standard academic review.
 
 ---
 
@@ -47,10 +46,10 @@ All detected entities are replaced with bracketed tags (e.g., `<PERSON>`, `<STUD
 |---|---|
 | **Dashboard UI** | [Streamlit](https://streamlit.io/) |
 | **Vision AI / OCR** | [Google Gemini 2.5 Flash](https://ai.google.dev/) |
-| **PII Analysis & Anonymization** | [Microsoft Presidio](https://microsoft.github.io/presidio/) |
+| **Zero-Shot AI Redaction** | [GLiNER Transformers](https://github.com/urchade/GLiNER) |
+| **Safety Net Anonymization** | [Microsoft Presidio](https://microsoft.github.io/presidio/) |
 | **Native PDF Text Extraction** | [pdfplumber](https://github.com/jsvine/pdfplumber) |
 | **Environment Management** | `python-dotenv` |
-| **Data Display** | `pandas` |
 
 ---
 
@@ -58,7 +57,7 @@ All detected entities are replaced with bracketed tags (e.g., `<PERSON>`, `<STUD
 
 - **Multi-University Batch Processing** — Automatically discovers all university subdirectories and processes every PDF transcript found, creating isolated output folders per institution.
 - **Gemini Vision AI Fallback** — If `pdfplumber` finds no native text (scanned/image PDF), the file is automatically uploaded to the Gemini Files API for OCR extraction.
-- **NLP-Powered PII Redaction** — Presidio with custom recognizers ensures high-recall anonymization across diverse transcript formats.
+- **Transformer-Powered PII Redaction** — Uses GLiNER's zero-shot model architecture to seamlessly extract PII regardless of university schema-mutations and layout differences.
 - **Interactive Diff Checker** — Side-by-side comparison of raw and masked transcripts in the browser, with PII tags highlighted in red for instant visual auditing.
 - **Academic Data Table** — Renders structured course/grade data per term. The student name is always shown as `<REDACTED>`.
 - **Masked Data Download** — One-click export of the anonymized `.txt` for compliance workflows.
@@ -114,7 +113,7 @@ source .venv/bin/activate
 ### 3. Install Dependencies
 
 ```bash
-pip install streamlit pdfplumber pandas python-dotenv presidio-analyzer presidio-anonymizer google-genai spacy
+pip install streamlit pdfplumber pandas python-dotenv presidio-analyzer presidio-anonymizer google-genai spacy gliner
 
 # Download the required spaCy English model for Presidio's NLP engine
 python -m spacy download en_core_web_lg
@@ -150,7 +149,8 @@ Processing University: Nova Southeastern University
 ============================================================
 Processing: Univ_5.pdf
   -> Raw text saved: .../Raw_Transcripts/Univ_5_raw.txt
-  Running Presidio NLP masking...
+  [Layer 1] Running GLiNER zero-shot NER...
+  [Layer 2] Running Presidio safety net...
   ✓ Done: Univ_5.pdf -> Univ_5_masked.txt
 
 All masking complete across all universities.
@@ -180,6 +180,7 @@ The dashboard will open automatically in your browser at `http://localhost:8501`
 
 - **No PII is stored or transmitted by the dashboard.** It reads from local `.txt` files only.
 - The Gemini API call uploads the **raw PDF** to Google's Files API for OCR. Files are not retained after processing per Google's data policy.
+- The **GLiNER Transformer Model** runs purely locally and does not transmit data back to external servers.
 - The `.env` file containing your `GEMINI_API_KEY` is listed in `.gitignore` and **must never be committed to version control.**
 
 ### Recommended `.gitignore` entries

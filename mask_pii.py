@@ -1,12 +1,13 @@
 import os
-import json
 import time
 import pdfplumber
+os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 from dotenv import load_dotenv
 from google import genai
-from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer
+from presidio_analyzer import AnalyzerEngine
 from presidio_anonymizer import AnonymizerEngine
 from presidio_anonymizer.entities import OperatorConfig
+from gliner import GLiNER
 
 # Load environment variables
 load_dotenv()
@@ -19,66 +20,20 @@ if not api_key or api_key == "YOUR_GEMINI_API_KEY_HERE":
 else:
     gemini_client = genai.Client(api_key=api_key)
 
-# Initialize Presidio Analyzer and Anonymizer
+# Initialize AI Models
+print("Loading GLiNER Model...")
+# Option: urchade/gliner_medium-v2.1 is the standard robust medium model
+gliner_model = GLiNER.from_pretrained("urchade/gliner_medium-v2.1")
+
+print("Loading Presidio Analyzer...")
 analyzer = AnalyzerEngine()
 anonymizer = AnonymizerEngine()
-
-# --- Custom Recognizers ---
-# 1. Custom Student ID Recognizer
-student_id_pattern = Pattern(
-    name="student_id_pattern",
-    regex=r"\b[A-Z]\d{8}\b",
-    score=0.85
-)
-student_id_recognizer = PatternRecognizer(
-    supported_entity="STUDENT_ID",
-    patterns=[student_id_pattern],
-    context=["Student No", "NO", "ID"]
-)
-analyzer.registry.add_recognizer(student_id_recognizer)
-
-# 2. Custom Address Recognizer (Strict pattern avoiding academic jargon)
-address_pattern = Pattern(
-    name="address_pattern",
-    regex=r"\b\d{1,5}\s+[A-Z][a-zA-Z\s]+\b(?:Ct|St|Ave|Blvd|Drive|Dr|Lane|Ln|Rd|Road)\b",
-    score=0.95
-)
-address_recognizer = PatternRecognizer(
-    supported_entity="STREET_ADDRESS",
-    patterns=[address_pattern],
-    context=["address", "street", "drive", "avenue", "court"]
-)
-analyzer.registry.add_recognizer(address_recognizer)
-
-# 3. Custom Student Name Recognizer (via lookbehind on 'Record of:')
-name_pattern = Pattern(
-    name="record_of_name_pattern",
-    regex=r"(?<=Record of:\s)[A-Z][a-zA-Z\s\-]+(?=\n|$)",
-    score=0.95
-)
-name_recognizer = PatternRecognizer(
-    supported_entity="PERSON",
-    patterns=[name_pattern]
-)
-analyzer.registry.add_recognizer(name_recognizer)
-
-# 4. Custom Location Recognizer (City, State Zip)
-location_pattern = Pattern(
-    name="city_state_zip_pattern",
-    regex=r"\b[A-Z][a-zA-Z\s]+,\s*[A-Z]{2}\s*\d{5}(?:-\d{4})?\b",
-    score=0.95
-)
-location_recognizer = PatternRecognizer(
-    supported_entity="LOCATION",
-    patterns=[location_pattern]
-)
-analyzer.registry.add_recognizer(location_recognizer)
 
 # Paths
 client_dir = r"c:\Users\Priyanshu\OneDrive\Desktop\Transcript_Dashboard_POC\Cleint_Nova"
 
-# Define the PII entities for Presidio
-entities_to_mask = ["PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "DATE_TIME", "STUDENT_ID", "STREET_ADDRESS", "LOCATION"]
+# Define the PII entities for Presidio (Safety Net)
+entities_to_mask = ["PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "DATE_TIME", "LOCATION"]
 
 # Operator configuration for Presidio output tags
 operators = {
@@ -86,21 +41,55 @@ operators = {
     "EMAIL_ADDRESS":  OperatorConfig("replace", {"new_value": "<EMAIL_ADDRESS>"}),
     "PHONE_NUMBER":   OperatorConfig("replace", {"new_value": "<PHONE_NUMBER>"}),
     "DATE_TIME":      OperatorConfig("replace", {"new_value": "<DATE_TIME>"}),
-    "STUDENT_ID":     OperatorConfig("replace", {"new_value": "<STUDENT_ID>"}),
-    "STREET_ADDRESS": OperatorConfig("replace", {"new_value": "<STREET_ADDRESS>"}),
     "LOCATION":       OperatorConfig("replace", {"new_value": "<LOCATION>"})
 }
 
+# ===========================================================================
+# GLiNER Zero-Shot NLP Masking
+# ===========================================================================
+
+def apply_gliner_masking(text: str) -> str:
+    """
+    Uses GLiNER for zero-shot Transformer NER to find academic PII.
+    """
+    labels = ['student name', 'student id', 'home address', 'phone number', 'email']
+    
+    # Map GLiNER labels to our standard Presidio-style tags
+    label_to_tag = {
+        'student name': '<PERSON>',
+        'student id': '<STUDENT_ID>',
+        'home address': '<STREET_ADDRESS>',
+        'phone number': '<PHONE_NUMBER>',
+        'email': '<EMAIL_ADDRESS>'
+    }
+
+    entities = gliner_model.predict_entities(text, labels)
+    
+    masked_text = text
+    # Sort entities by length descending so longer matches are replaced first
+    # This avoids partial sub-string replacements messing up longer overlapping matches
+    entities = sorted(entities, key=lambda e: len(e["text"]), reverse=True)
+    
+    for entity in entities:
+        val = entity["text"]
+        label = entity["label"]
+        tag = label_to_tag.get(label, f"<{label.upper().replace(' ', '_')}>")
+        
+        # Guard against replacing very short incidental strings
+        if val and len(val.strip()) > 1:
+            masked_text = masked_text.replace(val, tag)
+            
+    return masked_text
+
 
 # ===========================================================================
-# Presidio NLP Masking
+# Presidio NLP Masking (Safety Net)
 # ===========================================================================
 
 def apply_presidio_masking(text: str) -> str:
     """
-    Passes raw OCR text through Presidio to detect and redact PII.
-    Uses the built-in NLP engine plus four custom regex recognizers:
-    STUDENT_ID, STREET_ADDRESS, PERSON (lookbehind), and LOCATION.
+    Passes text through Presidio as a safety net to catch standard entities
+    like DATE_TIME that GLiNER might miss or wasn't explicitly prompted for.
     """
     analyzer_results = analyzer.analyze(
         text=text,
@@ -185,9 +174,13 @@ def process_pdfs(transcripts_dir, raw_transcripts_dir, masked_transcripts_dir):
             f.write(extracted_text)
         print(f"  -> Raw text saved: {raw_filepath}")
 
-        # --- Presidio NLP Masking ---
-        print(f"  Running Presidio NLP masking...")
-        final_masked_text = apply_presidio_masking(extracted_text)
+        # --- GLiNER NLP Masking ---
+        print(f"  [Layer 1] Running GLiNER zero-shot NER...")
+        gliner_masked_text = apply_gliner_masking(extracted_text)
+
+        # --- Presidio NLP Masking (Safety Net) ---
+        print(f"  [Layer 2] Running Presidio safety net...")
+        final_masked_text = apply_presidio_masking(gliner_masked_text)
 
         # Save the final masked output
         masked_filepath = os.path.join(masked_transcripts_dir, f"{base_filename}_masked.txt")
