@@ -77,102 +77,30 @@ analyzer.registry.add_recognizer(location_recognizer)
 # Paths
 client_dir = r"c:\Users\Priyanshu\OneDrive\Desktop\Transcript_Dashboard_POC\Cleint_Nova"
 
-# Define the PII entities for Presidio (Layer 2)
+# Define the PII entities for Presidio
 entities_to_mask = ["PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "DATE_TIME", "STUDENT_ID", "STREET_ADDRESS", "LOCATION"]
 
 # Operator configuration for Presidio output tags
 operators = {
-    "PERSON": OperatorConfig("replace", {"new_value": "<PERSON>"}),
-    "EMAIL_ADDRESS": OperatorConfig("replace", {"new_value": "<EMAIL_ADDRESS>"}),
-    "PHONE_NUMBER": OperatorConfig("replace", {"new_value": "<PHONE_NUMBER>"}),
-    "DATE_TIME": OperatorConfig("replace", {"new_value": "<DATE_TIME>"}),
-    "STUDENT_ID": OperatorConfig("replace", {"new_value": "<STUDENT_ID>"}),
+    "PERSON":         OperatorConfig("replace", {"new_value": "<PERSON>"}),
+    "EMAIL_ADDRESS":  OperatorConfig("replace", {"new_value": "<EMAIL_ADDRESS>"}),
+    "PHONE_NUMBER":   OperatorConfig("replace", {"new_value": "<PHONE_NUMBER>"}),
+    "DATE_TIME":      OperatorConfig("replace", {"new_value": "<DATE_TIME>"}),
+    "STUDENT_ID":     OperatorConfig("replace", {"new_value": "<STUDENT_ID>"}),
     "STREET_ADDRESS": OperatorConfig("replace", {"new_value": "<STREET_ADDRESS>"}),
-    "LOCATION": OperatorConfig("replace", {"new_value": "<LOCATION>"})
+    "LOCATION":       OperatorConfig("replace", {"new_value": "<LOCATION>"})
 }
 
 
 # ===========================================================================
-# LAYER 1: Deterministic PII Extractor (JSON-backed Sniper)
+# Presidio NLP Masking
 # ===========================================================================
 
-def get_json_val(section: dict, possible_keys: list) -> str:
+def apply_presidio_masking(text: str) -> str:
     """
-    Case-insensitive, schema-drift-resistant value extractor.
-    Searches a dict's keys lowercased against a list of lowercase candidate keys.
-    Returns the .value string if found, otherwise "".
-    """
-    if not isinstance(section, dict):
-        return ""
-    lower_section = {k.lower(): v for k, v in section.items()}
-    for key in possible_keys:
-        entry = lower_section.get(key.lower())
-        if isinstance(entry, dict):
-            val = entry.get("value", "")
-            if val and str(val).strip():
-                return str(val).strip()
-    return ""
-
-
-def extract_pii_from_json(json_path: str) -> dict:
-    """
-    Loads the JSON file and defensively extracts known PII values.
-    Handles schema drift via cascading key fallbacks.
-    Returns a dict with keys: name, student_id, address.
-    """
-    pii = {"name": "", "student_id": "", "address": ""}
-    if not os.path.exists(json_path):
-        return pii
-
-    try:
-        with open(json_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception as e:
-        print(f"  -> Warning: Could not load JSON for Layer 1: {e}")
-        return pii
-
-    student_info = data.get("studentinfo", {})
-
-    pii["name"] = get_json_val(student_info, [
-        "student name", "candidatename", "name", "fullname", "full name"
-    ])
-    pii["student_id"] = get_json_val(student_info, [
-        "nid", "student_id", "student id", "id", "usf_id", "university_id", "student no", "student_no"
-    ])
-    # Per correction: look in studentinfo for the student's mailing address
-    pii["address"] = get_json_val(student_info, [
-        "mailing_address", "address", "street_address", "home_address"
-    ])
-
-    return pii
-
-
-def apply_layer1(text: str, pii: dict) -> str:
-    """
-    Deterministically replaces known PII strings extracted from the JSON.
-    Guards against empty-string replacement which would corrupt the text.
-    """
-    replacements = {
-        pii.get("name", ""):       "<PERSON>",
-        pii.get("student_id", ""): "<STUDENT_ID>",
-        pii.get("address", ""):    "<STREET_ADDRESS>",
-    }
-    for pii_val, tag in replacements.items():
-        # Guard: only replace if value is non-empty and meaningfully long
-        if pii_val and len(pii_val.strip()) > 2:
-            text = text.replace(pii_val, tag)
-            print(f"  -> [Layer 1] Replaced '{pii_val[:30]}...' -> {tag}" if len(pii_val) > 30 else f"  -> [Layer 1] Replaced '{pii_val}' -> {tag}")
-    return text
-
-
-# ===========================================================================
-# LAYER 2: Presidio Probabilistic Dragnet
-# ===========================================================================
-
-def apply_layer2(text: str) -> str:
-    """
-    Passes the partially-masked text through Presidio to catch anything
-    Layer 1 missed (dates, phones, emails, OCR-garbled name variants).
+    Passes raw OCR text through Presidio to detect and redact PII.
+    Uses the built-in NLP engine plus four custom regex recognizers:
+    STUDENT_ID, STREET_ADDRESS, PERSON (lookbehind), and LOCATION.
     """
     analyzer_results = analyzer.analyze(
         text=text,
@@ -191,7 +119,7 @@ def apply_layer2(text: str) -> str:
 # Main Processing Pipeline
 # ===========================================================================
 
-def process_pdfs(transcripts_dir, jsons_dir, raw_transcripts_dir, masked_transcripts_dir, uni_folder):
+def process_pdfs(transcripts_dir, raw_transcripts_dir, masked_transcripts_dir):
     for filename in os.listdir(transcripts_dir):
         if not filename.lower().endswith(".pdf"):
             continue
@@ -257,15 +185,9 @@ def process_pdfs(transcripts_dir, jsons_dir, raw_transcripts_dir, masked_transcr
             f.write(extracted_text)
         print(f"  -> Raw text saved: {raw_filepath}")
 
-        # --- LAYER 1: Deterministic JSON-backed Masking ---
-        json_path = os.path.join(jsons_dir, f"{base_filename}.json.txt")
-        print(f"  [Layer 1] Loading PII from JSON: {json_path}")
-        pii_values = extract_pii_from_json(json_path)
-        partially_masked_text = apply_layer1(extracted_text, pii_values)
-
-        # --- LAYER 2: Presidio Probabilistic Dragnet ---
-        print(f"  [Layer 2] Running Presidio on partially-masked text...")
-        final_masked_text = apply_layer2(partially_masked_text)
+        # --- Presidio NLP Masking ---
+        print(f"  Running Presidio NLP masking...")
+        final_masked_text = apply_presidio_masking(extracted_text)
 
         # Save the final masked output
         masked_filepath = os.path.join(masked_transcripts_dir, f"{base_filename}_masked.txt")
@@ -280,31 +202,30 @@ if __name__ == "__main__":
         if not os.path.exists(client_dir):
             print(f"Client directory not found: {client_dir}")
             return
-            
+
         print(f"Starting Multi-Tenant Batch Processing in: {client_dir}")
-        
+
         for uni_folder in os.listdir(client_dir):
             uni_path = os.path.join(client_dir, uni_folder)
             if not os.path.isdir(uni_path):
                 continue
-    
+
             transcripts_dir = os.path.join(uni_path, "Transcripts")
             if not os.path.exists(transcripts_dir):
                 continue
-    
-            jsons_dir = os.path.join(uni_path, "Jsons")
+
             masked_transcripts_dir = os.path.join(uni_path, "Masked_Transcripts")
             raw_transcripts_dir = os.path.join(uni_path, "Raw_Transcripts")
-            
+
             # Create output directories if they don't exist
             os.makedirs(masked_transcripts_dir, exist_ok=True)
             os.makedirs(raw_transcripts_dir, exist_ok=True)
-            
+
             print(f"\n{'='*70}")
             print(f"Processing University: {uni_folder}")
             print(f"{'='*70}")
-            
-            process_pdfs(transcripts_dir, jsons_dir, raw_transcripts_dir, masked_transcripts_dir, uni_folder)
+
+            process_pdfs(transcripts_dir, raw_transcripts_dir, masked_transcripts_dir)
 
     process_client_directory()
     print("\nAll masking complete across all universities.")
